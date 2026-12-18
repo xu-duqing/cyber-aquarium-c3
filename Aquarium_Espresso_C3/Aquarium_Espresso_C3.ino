@@ -47,6 +47,7 @@
 #include "clione.h"
 #include "critters.h"
 #include "visitors.h"
+#include "vortex.h"
 #include "fastmath.h"
 #include <Preferences.h>
 
@@ -59,6 +60,7 @@ static Sim  sim;
 #define FB_DUMP 0      // debug: DUMP sends the last frame over serial, BENCH times drawing
                        // one frame 30 times over, REC <n> streams the next n frames at a
                        // fixed 1/23 s step (0 for normal use)
+#define VORTEX_PERF 0   // debug: print the effect's frame time to the console
 
 // ---------------------------------------------------------------------------
 // Serial console: choosing what goes in each of the five places (sim.h).
@@ -69,6 +71,7 @@ static Sim  sim;
 //   RESET | CLEAR                 everything back to RND
 //   HELP                          the codes
 //   REBOOT                        restart, to see it
+//   FX [TANK|VORTEX]              the whole-scene effect (saved, like SET)
 //
 // A set place takes any kind at all. Settings are kept in NVS and take effect
 // at the next boot - the tank is never restocked under the viewer.
@@ -77,6 +80,13 @@ static Preferences prefs;
 static SemaphoreHandle_t semFrame, semDone, semBand;   // see pusher()
 static const char* PREF_NS = "aqesp";
 static const char* PREF_KEY = "places";
+
+// The whole-scene effect sits beside the stocking in NVS:
+//   FX_TANK    the community aquarium (default)
+//   FX_VORTEX  the Milkdrop Vortex toy (no fish, no sim: see vortex.cpp)
+enum TankEffect : uint8_t { FX_TANK = 0, FX_VORTEX = 1 };
+static uint8_t gEffect = FX_TANK;
+static const char* effectName(uint8_t e) { return e == FX_VORTEX ? "VORTEX" : "TANK"; }
 
 static void loadPlaces() {
   if (!prefs.begin(PREF_NS, true)) return;       // nothing saved yet
@@ -89,6 +99,19 @@ static void loadPlaces() {
 static void savePlaces() {
   prefs.begin(PREF_NS, false);
   prefs.putBytes(PREF_KEY, gForce, N_PLACES);
+  prefs.end();
+}
+
+static void loadEffect() {
+  if (!prefs.begin(PREF_NS, true)) return;
+  uint8_t v = prefs.getUChar("fx", FX_TANK);
+  prefs.end();
+  gEffect = (v == FX_VORTEX) ? FX_VORTEX : FX_TANK;
+}
+
+static void saveEffect(uint8_t v) {
+  prefs.begin(PREF_NS, false);
+  prefs.putUChar("fx", v);
   prefs.end();
 }
 
@@ -139,6 +162,11 @@ Visitors (not stocked; they come and go on their own)
  VIS OCT    the octopus
  VIS JEL    the jellyfish
  VIS OFF    send the current one away
+
+Effects (whole scene, saved and take effect at the next boot)
+ FX                 show the current effect
+ FX TANK            the community tank (default)
+ FX VORTEX          Milkdrop Vortex: LUT feedback rings, synthetic 128 BPM
 )");
 }
 
@@ -201,8 +229,23 @@ static void runCommand(char* line) {
     else if (n >= 2 && (!strcasecmp(tok[1], "SEA") || !strcasecmp(tok[1], "SEAHORSE"))) visitorsSummon(1);
     else visitorsSummon(0);
     Serial.printf("VISITOR %s st=%d\n", visitorName(), visitorState());
+  } else if (!strcasecmp(tok[0], "FX")) {
+    if (n < 2) {
+      Serial.printf("EFFECT %s\n", effectName(gEffect));
+    } else {
+      uint8_t v;
+      if (!strcasecmp(tok[1], "TANK") || !strcasecmp(tok[1], "0")) v = FX_TANK;
+      else if (!strcasecmp(tok[1], "VORTEX") || !strcasecmp(tok[1], "1")) v = FX_VORTEX;
+      else { Serial.println("ERROR: FX TANK | FX VORTEX"); return; }
+      saveEffect(v);
+      Serial.println("FX OK, REBOOT NOW...");
+      Serial.flush();
+      delay(200);
+      ESP.restart();
+    }
   } else if (!strcasecmp(tok[0], "SHOW")) {
     showPlaces();
+    Serial.printf("EFFECT %s\n", effectName(gEffect));
     // the visitors are not part of the stocking, so they get their own line
     Serial.printf("VISITOR %s st=%d wait=%.1f\n",
                   visitorName(), visitorState(), visitorWait());
@@ -398,12 +441,18 @@ void setup() {
   Serial.printf("sprites baked in %lu ms\n", (unsigned long)(millis() - t0));
 
   loadPlaces();
-  makeSim(sim);
-  if (sim.ebiDay) {
-    secretText.setColorDepth(16);
-    secretText.setBuffer(FB, FB_W, FB_H, 16);
-    secretT = 0.0f;
+  loadEffect();
+  if (gEffect == FX_VORTEX) {
+    vortexInit();
+  } else {
+    makeSim(sim);
+    if (sim.ebiDay) {
+      secretText.setColorDepth(16);
+      secretText.setBuffer(FB, FB_W, FB_H, 16);
+      secretT = 0.0f;
+    }
   }
+  Serial.printf("effect: %s\n", effectName(gEffect));
 
   semFrame = xSemaphoreCreateBinary();
   semDone = xSemaphoreCreateBinary();
@@ -431,6 +480,44 @@ void loop() {
 #if FB_DUMP
   if (recLeft > 0) dt = REC_DT;
 #endif
+
+  // -------------------------------------------------------------------------
+  // FX VORTEX: the Milkdrop toy owns the framebuffer.  No sim, no fish, no
+  // scene layers at all; the frame is filled by vortexFrame() and then sent
+  // through the ordinary 5-band DMA pusher.  Wait for the previous frame to
+  // leave before touching FB, exactly like the community path does.
+  // -------------------------------------------------------------------------
+  if (gEffect == FX_VORTEX) {
+    xSemaphoreTake(semDone, portMAX_DELAY);
+    clipBand(0, FB_H);
+#if VORTEX_PERF
+    uint32_t vT0 = micros();
+#endif
+    vortexFrame(dt);
+#if VORTEX_PERF
+    static uint32_t vpAt = 0, vpFrames = 0, vpUs = 0;
+    vpUs += (uint32_t)(micros() - vT0);
+    vpFrames++;
+    if (millis() - vpAt >= 5000) {
+      uint32_t el = millis() - vpAt;
+      Serial.printf("vortex %.1f fps, frame %.2f ms\n",
+                    vpFrames * 1000.0f / el, vpUs / 1000.0f / vpFrames);
+      vpAt = millis(); vpFrames = 0; vpUs = 0;
+    }
+#endif
+    maskBorder();
+#if FB_DUMP
+    if (recLeft > 0) {
+      Serial.print("FBDUMP\n");
+      Serial.write((const uint8_t*)FB, (size_t)FB_W * FB_H * 2);
+      if (--recLeft == 0) Serial.flush();
+    }
+#endif
+    xSemaphoreGive(semFrame);
+
+    pollConsole();
+    return;
+  }
 
   autoTap -= dt;
   if (autoTap <= 0) {
